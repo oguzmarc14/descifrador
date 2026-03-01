@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Cifrador / Descifrador: César + Atbash (Auto-detect ES/EN)</title>
+  <style>
+    body{font-family:system-ui,Arial;margin:24px;max-width:1050px}
+    textarea,input,select,button{width:100%;padding:10px;font-size:14px}
+    textarea{min-height:120px}
+    .card{border:1px solid #ddd;border-radius:12px;padding:14px;margin-bottom:12px}
+    .grid{display:grid;gap:12px;grid-template-columns:1fr}
+    @media(min-width:900px){.grid{grid-template-columns:1fr 1fr}}
+    small{color:#555}
+    code{background:#f4f4f4;padding:2px 6px;border-radius:6px}
+    .row{display:flex;gap:12px;align-items:end}
+    .row>*{flex:1}
+    .tag{display:inline-block;background:#f4f4f4;border:1px solid #ddd;border-radius:999px;padding:2px 10px;margin-right:6px;margin-bottom:6px}
+    .warn{color:#a33;margin-top:6px}
+  </style>
+</head>
+<body>
+
+<h1>Cifrador / Descifrador (César y Atbash) + Auto-detect ES/EN</h1>
+<p><small>
+  <b>Auto</b> prueba Atbash y César (todos los shifts) y elige el resultado más legible (español/inglés).
+  El <b>módulo</b> es <code>N</code> = longitud del conjunto.
+</small></p>
+
+<div class="card">
+  <label><b>Conjunto de caracteres (alfabeto) — opcional</b></label>
+  <input id="alphabet" spellcheck="false"
+    placeholder="Si lo dejas vacío, el Auto usará alfabetos inteligentes (May, May+min, completo, ASCII imprimible)." />
+  <small id="modInfo">Si no escribes nada aquí, Auto elegirá el mejor alfabeto.</small>
+  <div id="dupWarn" class="warn"></div>
+</div>
+
+<div class="card">
+  <div class="row">
+    <div>
+      <label><b>Método (manual)</b></label>
+      <select id="method">
+        <option value="caesar">César</option>
+        <option value="atbash">Atbash</option>
+      </select>
+    </div>
+    <div>
+      <label><b>Acción (manual)</b></label>
+      <select id="action">
+        <option value="encrypt">Cifrar</option>
+        <option value="decrypt">Descifrar</option>
+      </select>
+    </div>
+    <div>
+      <label><b>Shift (solo César)</b></label>
+      <input id="shift" type="number" value="3" min="-9999" max="9999" />
+    </div>
+  </div>
+
+  <div class="row" style="margin-top:12px">
+    <button id="runBtn">Ejecutar (manual)</button>
+    <button id="autoBtn" type="button">🚀 Auto-detectar y descifrar</button>
+    <button id="swapBtn" type="button">Pasar salida → entrada</button>
+    <button id="clearBtn" type="button">Limpiar</button>
+  </div>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <label><b>Entrada</b></label>
+    <textarea id="input" placeholder="Escribe o pega aquí el texto (cifrado o normal)..."></textarea>
+  </div>
+
+  <div class="card">
+    <label><b>Salida</b></label>
+    <textarea id="output" readonly></textarea>
+    <div id="info" style="margin-top:8px;line-height:1.6"></div>
+    <small id="tip"></small>
+  </div>
+</div>
+
+<script>
+  // ====== Presets de alfabetos candidatos ======
+  const ALPHA_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const ALPHA_LOWER = "abcdefghijklmnopqrstuvwxyz";
+  const ALPHA_DIGIT = "0123456789";
+  const ALPHA_PUNC  = " .,;:!?¿¡()[]{}-_/&@#%$+=*'\"";
+  const ALPHA_ASCII_PRINTABLE = (() => {
+    let s = "";
+    for (let c = 32; c <= 126; c++) s += String.fromCharCode(c);
+    return s;
+  })();
+
+  // ====== Utilidades ======
+  function dedupeKeepOrder(str){
+    const seen = new Set();
+    let out = "";
+    for (const ch of str){
+      if (!seen.has(ch)){
+        seen.add(ch);
+        out += ch;
+      }
+    }
+    return out;
+  }
+
+  function hasDuplicates(str){
+    const seen = new Set();
+    for (const ch of str){
+      if (seen.has(ch)) return true;
+      seen.add(ch);
+    }
+    return false;
+  }
+
+  function normalizeShift(shift, mod){
+    if (mod === 0) return 0;
+    let s = shift % mod;
+    if (s < 0) s += mod;
+    return s;
+  }
+
+  // ====== Cifrados ======
+  // César (sobre conjunto): idx -> (idx + shift) mod N
+  function caesarTransform(text, alphabet, shift){
+    const N = alphabet.length;
+    const s = normalizeShift(shift, N);
+    let out = "";
+    for (const ch of text){
+      const idx = alphabet.indexOf(ch);
+      if (idx === -1) out += ch;
+      else out += alphabet[(idx + s) % N];
+    }
+    return out;
+  }
+
+  // Atbash (sobre conjunto): idx -> (N - 1 - idx). Es simétrico.
+  function atbashTransform(text, alphabet){
+    const N = alphabet.length;
+    let out = "";
+    for (const ch of text){
+      const idx = alphabet.indexOf(ch);
+      if (idx === -1) out += ch;
+      else out += alphabet[N - 1 - idx];
+    }
+    return out;
+  }
+
+  // ====== Scoring: Español + Inglés + estructura ======
+  const COMMON_ES = [
+    " el "," la "," de "," que "," y "," en "," los "," las "," un "," una "," no "," es "," por "," para "," con ",
+    " como "," más "," si "," del "," al "," se "," lo "," mi "," tu "," su "," pero "," porque "
+  ];
+
+  const COMMON_EN = [
+    " the "," and "," of "," to "," is "," in "," that "," it "," you "," for "," on "," with "," as "," are "," be "," not "
+  ];
+
+  function scoreLanguage(text){
+    const t = " " + (text || "").toLowerCase() + " ";
+    let score = 0;
+
+    for (const w of COMMON_ES){
+      score += (t.split(w).length - 1) * 4;
+    }
+    for (const w of COMMON_EN){
+      score += (t.split(w).length - 1) * 4;
+    }
+
+    // Bonus: vocales / espacios (texto “natural”)
+    score += Math.min((t.match(/[aeiouáéíóúü]/g) || []).length, 120) * 0.15;
+    score += Math.min((t.match(/ /g) || []).length, 120) * 0.08;
+
+    // Penaliza símbolos raros que suelen aparecer cuando está mal descifrado
+    score -= (t.match(/[~^`\\]/g) || []).length * 2;
+
+    return score;
+  }
+
+  // ====== Candidatos de alfabetos ======
+  function buildCandidateAlphabets(cipherText, customAlphabetRaw){
+    const candidates = [];
+    const custom = (customAlphabetRaw || "").trim();
+
+    if (custom.length){
+      candidates.push({ name: "Personalizado", alpha: dedupeKeepOrder(custom) });
+    }
+
+    candidates.push({ name: "Mayúsculas", alpha: ALPHA_UPPER });
+    candidates.push({ name: "May+min", alpha: ALPHA_UPPER + ALPHA_LOWER });
+    candidates.push({ name: "May+min+nums", alpha: ALPHA_UPPER + ALPHA_LOWER + ALPHA_DIGIT });
+    candidates.push({ name: "Completo (común)", alpha: ALPHA_UPPER + ALPHA_LOWER + ALPHA_DIGIT + ALPHA_PUNC });
+    candidates.push({ name: "ASCII imprimible", alpha: ALPHA_ASCII_PRINTABLE });
+
+    if (/[¿¡]/.test(cipherText)) {
+      candidates.push({ name: "Completo + ¿¡", alpha: dedupeKeepOrder(ALPHA_UPPER + ALPHA_LOWER + ALPHA_DIGIT + ALPHA_PUNC + "¿¡") });
+    }
+
+    return candidates.map(c => ({ ...c, alpha: dedupeKeepOrder(c.alpha) }))
+                    .filter(c => c.alpha.length > 0);
+  }
+
+  // ====== Auto-detectar: prueba Atbash + César brute-force ======
+  function autoDetectDecrypt(cipherText, candidates){
+    let best = { text: "", method: "", shift: null, alphaName: "", alphaLen: 0, score: -Infinity };
+
+    for (const cand of candidates){
+      const alphabet = cand.alpha;
+      const N = alphabet.length;
+
+      // Atbash
+      const at = atbashTransform(cipherText, alphabet);
+      const atScore = scoreLanguage(at);
+      if (atScore > best.score){
+        best = { text: at, method: "Atbash", shift: null, alphaName: cand.name, alphaLen: N, score: atScore };
+      }
+
+      // César: probar todos los shifts (descifrar = aplicar -k)
+      for (let k = 0; k < N; k++){
+        const candidate = caesarTransform(cipherText, alphabet, -k);
+        const sc = scoreLanguage(candidate);
+        if (sc > best.score){
+          best = { text: candidate, method: "César", shift: k, alphaName: cand.name, alphaLen: N, score: sc };
+        }
+      }
+    }
+
+    return best;
+  }
+
+  // ====== UI ======
+  const elAlphabet = document.getElementById("alphabet");
+  const elModInfo  = document.getElementById("modInfo");
+  const elDupWarn  = document.getElementById("dupWarn");
+
+  const elMethod = document.getElementById("method");
+  const elAction = document.getElementById("action");
+  const elShift  = document.getElementById("shift");
+
+  const elInput  = document.getElementById("input");
+  const elOutput = document.getElementById("output");
+  const elInfo   = document.getElementById("info");
+  const elTip    = document.getElementById("tip");
+
+  function refreshAlphabetInfo(){
+    const raw = elAlphabet.value.trim();
+    if (!raw){
+      elModInfo.textContent = "Auto usará alfabetos inteligentes (no necesitas escribir uno).";
+      elDupWarn.textContent = "";
+      return;
+    }
+    const a = dedupeKeepOrder(raw);
+    elModInfo.textContent = `Módulo N = ${a.length} (tamaño del conjunto)`;
+    elDupWarn.textContent = hasDuplicates(raw)
+      ? "⚠️ Tu alfabeto tiene duplicados. Se eliminarán automáticamente al usarlo, pero es mejor quitarlos."
+      : "";
+  }
+
+  function runManual(){
+    const raw = elAlphabet.value.trim();
+    const alphabet = raw ? dedupeKeepOrder(raw) : (ALPHA_UPPER + ALPHA_LOWER + ALPHA_DIGIT + ALPHA_PUNC);
+    const method = elMethod.value;
+    const action = elAction.value;
+    const shift = parseInt(elShift.value || "0", 10) || 0;
+    const text = elInput.value || "";
+
+    if (!alphabet.length){
+      elOutput.value = "";
+      elInfo.innerHTML = "<span class='tag'>Error</span> Define un conjunto válido.";
+      return;
+    }
+
+    let result = "";
+    if (method === "atbash"){
+      result = atbashTransform(text, alphabet);
+      elInfo.innerHTML = `<span class="tag">Manual</span> Método: <b>Atbash</b> <span class="tag">N=${alphabet.length}</span>`;
+      elTip.textContent = "Atbash es simétrico: cifrar=descifrar.";
+    } else {
+      const eff = (action === "encrypt") ? shift : -shift;
+      result = caesarTransform(text, alphabet, eff);
+      elInfo.innerHTML = `<span class="tag">Manual</span> Método: <b>César</b> <span class="tag">Acción=${action}</span> <span class="tag">Shift=${shift}</span> <span class="tag">N=${alphabet.length}</span>`;
+      elTip.textContent = "En César: módulo N = tamaño del alfabeto; descifrar equivale a shift negativo.";
+    }
+
+    elOutput.value = result;
+  }
+
+  function runAuto(){
+    const cipher = elInput.value || "";
+    if (!cipher.trim()){
+      elOutput.value = "";
+      elInfo.innerHTML = "<span class='tag'>Tip</span> Pega un texto cifrado primero.";
+      elTip.textContent = "";
+      return;
+    }
+
+    const customRaw = elAlphabet.value || "";
+    const candidates = buildCandidateAlphabets(cipher, customRaw);
+    const best = autoDetectDecrypt(cipher, candidates);
+
+    elOutput.value = best.text;
+
+    const shiftText = (best.shift === null) ? "N/A" : String(best.shift);
+    elInfo.innerHTML =
+      `<div><span class="tag">Detectado</span> <b>${best.method}</b></div>
+       <div><span class="tag">Shift</span> ${shiftText}</div>
+       <div><span class="tag">Alfabeto</span> ${best.alphaName}</div>
+       <div><span class="tag">Módulo N</span> ${best.alphaLen}</div>
+       <div><span class="tag">Score</span> ${best.score.toFixed(2)}</div>`;
+
+    // Tips útiles para examen
+    if (customRaw.trim().length && best.alphaName !== "Personalizado"){
+      elTip.textContent = "Tip: tu alfabeto personalizado no coincidía (faltaban caracteres/orden). Auto eligió otro alfabeto para descifrar mejor.";
+    } else {
+      elTip.textContent = "Tip: si algún día falla, pide/infiera el alfabeto exacto del profe (mismo orden) y úsalo como 'Personalizado'.";
+    }
+
+    // Ajusta selects (solo para que se vea bonito)
+    if (best.method === "Atbash"){
+      elMethod.value = "atbash";
+      elAction.value = "decrypt";
+    } else {
+      elMethod.value = "caesar";
+      elAction.value = "decrypt";
+      elShift.value = best.shift ?? 0;
+    }
+  }
+
+  document.getElementById("runBtn").addEventListener("click", runManual);
+  document.getElementById("autoBtn").addEventListener("click", runAuto);
+
+  document.getElementById("swapBtn").addEventListener("click", () => {
+    elInput.value = elOutput.value;
+    elOutput.value = "";
+    elInfo.innerHTML = "";
+    elTip.textContent = "";
+  });
+
+  document.getElementById("clearBtn").addEventListener("click", () => {
+    elInput.value = "";
+    elOutput.value = "";
+    elInfo.innerHTML = "";
+    elTip.textContent = "";
+  });
+
+  elAlphabet.addEventListener("input", refreshAlphabetInfo);
+  refreshAlphabetInfo();
+</script>
+
+</body>
+</html>
